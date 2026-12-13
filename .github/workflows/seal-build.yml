@@ -1,0 +1,136 @@
+# Build and test golang.org/x/net. Upstream has no GitHub Actions CI (it is
+# tested on Go's LUCI builders with `go test ./...`), so this workflow mirrors
+# that: build every package and run the full test suite on Linux, macOS and
+# Windows, then produce the proxy-style module zip on the Linux leg.
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated top-level test names to run instead of the full suite"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    name: build-test (${{ matrix.os }}, go ${{ matrix.go }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        go: ["1.26.x"]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Go version
+        run: go version && go env GOOS GOARCH
+
+      - name: Produce module zip
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          # Pack from a copy of the tree with this workflow removed: upstream's
+          # module ships no .github/, so the seal workflow must not enter the zip.
+          MODSRC="$RUNNER_TEMP/modsrc"
+          mkdir -p "$MODSRC"
+          tar --exclude=./.git -cf - . | tar -xf - -C "$MODSRC"
+          rm -f "$MODSRC/.github/workflows/seal-build.yml"
+          find "$MODSRC/.github" -depth -type d -empty -delete
+          ZIPPER="$RUNNER_TEMP/zipper"
+          mkdir -p "$ZIPPER" "$RUNNER_TEMP/build_output"
+          cat > "$ZIPPER/create_mod.go" <<'EOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	if len(os.Args) != 5 {
+          		log.Fatal("usage: create_mod <module-path> <version> <source-dir> <output-zip>")
+          	}
+          	m := module.Version{Path: os.Args[1], Version: os.Args[2]}
+          	f, err := os.Create(os.Args[4])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer f.Close()
+          	if err := zip.CreateFromDir(f, m, os.Args[3]); err != nil {
+          		log.Fatal(err)
+          	}
+          	log.Printf("created module zip: %s", os.Args[4])
+          }
+          EOF
+          cd "$ZIPPER"
+          go mod init example.com/zipper
+          go get golang.org/x/mod@v0.27.0
+          go run . golang.org/x/net v0.59.0 "$MODSRC" "$RUNNER_TEMP/build_output/v0.59.0.zip"
+          unzip -l "$RUNNER_TEMP/build_output/v0.59.0.zip" | tail -1
+
+      - name: Build
+        run: go build ./...
+
+      - name: Test
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          if [ -n "$TEST_FILTER" ]; then
+            go test -v -timeout 30m -run "^($(echo "$TEST_FILTER" | tr ' ' '|'))$" ./... 2>&1 | tee "$RUNNER_TEMP/scoped.log"
+            for t in $TEST_FILTER; do
+              grep -qE "^=== RUN[[:space:]]+${t}(/|$)" "$RUNNER_TEMP/scoped.log" || { echo "selected test $t did not run"; exit 1; }
+            done
+          else
+            go test -v -timeout 30m ./... 2>&1 | tee "$RUNNER_TEMP/full.log"
+          fi
+
+      - name: Test summary and skip report
+        if: always() && inputs.test-filter == ''
+        run: |
+          LOG="$RUNNER_TEMP/full.log"
+          if [ ! -f "$LOG" ]; then echo "no full-suite log"; exit 1; fi
+          echo "=== Skipped tests (name: reason) ==="
+          # go test -v prints a test's t.Skip message while the test runs (after
+          # its "=== RUN"/"=== CONT"), before its "--- SKIP" line; subtest results
+          # print after the parent finishes. Key each message by the running
+          # test's name and report one line per (top-level test, reason).
+          awk '{sub(/\r$/, "")}
+               /^=== (RUN|CONT|PAUSE|NAME) /{cur=$3; next}
+               /^[[:space:]]*--- (PASS|FAIL): /{next}
+               /^[[:space:]]*--- SKIP: /{n=$3; r=msg[n]; if (r=="") r="(skip message not printed)";
+                 top=n; sub(/\/.*/, "", top);
+                 if (top==n) key="SKIP " n ": " r; else key="SKIP " top "/* subtests: " r;
+                 cnt[key]++; next}
+               /^[[:space:]]+[^[:space:]]+\.go:[0-9]+: /{m=$0; sub(/^[[:space:]]+/, "", m); msg[cur]=m}
+               END{for (k in cnt) print k " [" cnt[k] "]"}' "$LOG" | sort
+          echo "=== Failed tests ==="
+          if ! grep -E '^[[:space:]]*--- FAIL: ' "$LOG"; then echo "(none)"; fi
+          echo "=== Package results ==="
+          echo "packages ok: $(grep -cE '^ok[[:space:]]' "$LOG"), packages failed: $(grep -cE '^FAIL[[:space:]]' "$LOG"), packages without tests: $(grep -c 'no test files' "$LOG")"
+          echo "TEST SUMMARY (${{ matrix.os }}): $(grep -c '^--- PASS' "$LOG") passed, $(grep -c '^--- FAIL' "$LOG") failed, $(grep -c '^--- SKIP' "$LOG") skipped (top-level tests)"
+
+      - name: Upload module zip
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-module-zip
+          path: ${{ runner.temp }}/build_output/v0.59.0.zip
+          if-no-files-found: error
